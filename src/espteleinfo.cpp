@@ -67,11 +67,67 @@ void ESPTeleInfo::initMqtt(char *server, uint16_t port, char *username, char *pa
     // we use the power delay for generic data, *1000 to get ms
     delay_generic = period_data * 1000;
 
+    mqtt_enabled = (server[0] != '\0');
     mqttClient.setServer(server, port);
+}
+
+void ESPTeleInfo::initHttp(const char *url)
+{
+    http_host[0] = '\0';
+    http_path[0] = '\0';
+    http_port = 80;
+    http_fail = 0;
+    http_pending = false;
+    if (url == nullptr || url[0] == '\0')
+    {
+        return;
+    }
+    // HTTPS non géré (trop gourmand en RAM) : envoi désactivé
+    if (strncmp(url, "https://", 8) == 0)
+    {
+        return;
+    }
+    if (strncmp(url, "http://", 7) == 0)
+    {
+        url += 7;
+    }
+    // hôte[:port][/chemin]
+    size_t i = 0;
+    while (url[i] != '\0' && url[i] != ':' && url[i] != '/' && i < sizeof(http_host) - 1)
+    {
+        http_host[i] = url[i];
+        i++;
+    }
+    http_host[i] = '\0';
+    if (url[i] == ':')
+    {
+        http_port = (uint16_t)atoi(url + i + 1);
+        while (url[i] != '\0' && url[i] != '/')
+        {
+            i++;
+        }
+    }
+    if (http_port == 0)
+    {
+        http_port = 80;
+    }
+    if (url[i] == '/')
+    {
+        strncpy(http_path, url + i, sizeof(http_path) - 1);
+        http_path[sizeof(http_path) - 1] = '\0';
+    }
+    else
+    {
+        strcpy(http_path, "/");
+    }
 }
 
 bool ESPTeleInfo::connectMqtt()
 {
+    if (!mqtt_enabled)
+    {
+        return false;
+    }
     if (mqtt_user[0] == '\0')
     {
         return mqttClient.connect(UNIQUE_ID);
@@ -237,6 +293,8 @@ void ESPTeleInfo::loop(void)
         ts_startup = millis();
     }
 
+    PollHttp();
+
     if (Serial.available())
     {
         teleinfo.process(Serial.read());
@@ -251,6 +309,21 @@ void ESPTeleInfo::loop(void)
         {
             SendAllUnsentData();
             ts_generic = millis();
+        }
+
+        // envoi HTTP (JSON) : même période que MQTT, au minimum 10 s ; double après chaque échec de connexion (5 min max)
+        if (http_host[0] != '\0' && !http_pending)
+        {
+            unsigned long period_http = (delay_generic > 10000) ? delay_generic : 10000;
+            for (uint8_t k = 0; k < http_fail && period_http < 300000UL; k++)
+            {
+                period_http *= 2;
+            }
+            if (millis() - ts_http > period_http)
+            {
+                SendHttp();
+                ts_http = millis();
+            }
         }
 
         if (adresseCompteur[0] == '\0')
@@ -277,6 +350,10 @@ void ESPTeleInfo::loop(void)
 
 bool ESPTeleInfo::LogStartup()
 {
+    if (!mqtt_enabled)
+    {
+        return false;
+    }
     int8_t nbTry = 0;
     while (nbTry < NBTRY && !connectMqtt())
     {
@@ -316,6 +393,10 @@ bool ESPTeleInfo::sendGenericData()
 // 100 char max !
 void ESPTeleInfo::Log(String s)
 {
+    if (!mqtt_enabled)
+    {
+        return;
+    }
     int8_t nbTry = 0;
     while (nbTry < NBTRY && !connectMqtt())
     {
@@ -333,6 +414,11 @@ void ESPTeleInfo::sendMqttDiscovery()
 {
     discoveryDevice = "\"dev\":{\"ids\":\"" + String(UNIQUE_ID) + "\" ,\"name\":\"TeleInfoKit\",\"sw\":\"" + String(VERSION) + "\",\"mdl\":\"TeleInfoKit v4\",\"mf\": \"342apps\"}";
     mqttClient.setBufferSize(500);
+
+    if (!mqtt_enabled)
+    {
+        return;
+    }
 
     int8_t nbTry = 0;
     while (nbTry < NBTRY && !connectMqtt())
@@ -638,3 +724,180 @@ String ESPTeleInfo::sanitizeLabel(String input)
     input.replace("/", "_");
     return input;
 } 
+
+// Compte les octets sans rien stocker (calcul de Content-Length)
+class CountPrint : public Print
+{
+public:
+    using Print::write;
+    size_t count = 0;
+    size_t write(uint8_t) override
+    {
+        count++;
+        return 1;
+    }
+    size_t write(const uint8_t *, size_t n) override
+    {
+        count += n;
+        return n;
+    }
+};
+
+// Envoie vers le client par paquets de 128 octets (évite un gros String en RAM)
+class ClientPrint : public Print
+{
+public:
+    using Print::write;
+    explicit ClientPrint(WiFiClient &c) : client(c) {}
+    size_t write(uint8_t b) override
+    {
+        buf[n++] = b;
+        if (n == sizeof(buf))
+        {
+            done();
+        }
+        return 1;
+    }
+    size_t write(const uint8_t *p, size_t len) override
+    {
+        for (size_t i = 0; i < len; i++)
+        {
+            write(p[i]);
+        }
+        return len;
+    }
+    void done()
+    {
+        if (n > 0)
+        {
+            client.write(buf, n);
+            n = 0;
+        }
+    }
+
+private:
+    WiFiClient &client;
+    uint8_t buf[128];
+    size_t n = 0;
+};
+
+// Écrit toutes les valeurs TIC courantes en un seul objet JSON.
+// Valeurs numériques sans guillemets (zéros de tête retirés), sauf les identifiants (ADCO, ADSC, PRM) qui restent du texte.
+void ESPTeleInfo::writeJson(Print &out, ValueList *item)
+{
+    out.print(F("{\"id\":\""));
+    out.print(UNIQUE_ID);
+    out.print('"');
+
+    while (item->next)
+    {
+        item = item->next;
+        if (item->name == nullptr || item->name[0] == '\0' || item->value == nullptr)
+        {
+            continue;
+        }
+        out.print(F(",\""));
+        out.print(sanitizeLabel(String(item->name)));
+        out.print(F("\":"));
+
+        const char *v = item->value;
+        bool numeric = (v[0] != '\0') && strcmp(item->name, "ADCO") != 0 && strcmp(item->name, "ADSC") != 0 && strcmp(item->name, "PRM") != 0;
+        for (const char *c = v; numeric && *c; c++)
+        {
+            if (*c < '0' || *c > '9')
+            {
+                numeric = false;
+            }
+        }
+        if (numeric)
+        {
+            while (v[0] == '0' && v[1] != '\0')
+            {
+                v++;
+            }
+            out.print(v);
+        }
+        else
+        {
+            out.print('"');
+            for (const char *c = v; *c; c++)
+            {
+                if (*c == '"' || *c == '\\')
+                {
+                    out.print('\\');
+                }
+                if ((unsigned char)*c >= 0x20)
+                {
+                    out.print(*c);
+                }
+            }
+            out.print('"');
+        }
+    }
+    out.print('}');
+}
+
+// Envoi sans attente : connexion courte (300 ms), requête écrite, puis la réponse est lue (ou abandonnée
+// au bout de 2 s) par PollHttp() depuis loop(), sans jamais bloquer la réception de la téléinfo.
+void ESPTeleInfo::SendHttp()
+{
+    if (http_host[0] == '\0' || http_pending || WiFi.status() != WL_CONNECTED)
+    {
+        return;
+    }
+    ValueList *first = teleinfo.getList();
+    if (!first)
+    {
+        return;
+    }
+
+    CountPrint counter;
+    writeJson(counter, first);
+
+    httpClient.stop();
+    httpClient.setTimeout(300);
+    if (!httpClient.connect(http_host, http_port))
+    {
+        if (http_fail < 6)
+        {
+            http_fail++;
+        }
+        return;
+    }
+    http_fail = 0;
+    httpClient.setNoDelay(true);
+
+    httpClient.print(F("POST "));
+    httpClient.print(http_path);
+    httpClient.print(F(" HTTP/1.1\r\nHost: "));
+    httpClient.print(http_host);
+    if (http_port != 80)
+    {
+        httpClient.print(':');
+        httpClient.print(http_port);
+    }
+    httpClient.print(F("\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "));
+    httpClient.print(counter.count);
+    httpClient.print(F("\r\n\r\n"));
+
+    ClientPrint body(httpClient);
+    writeJson(body, first);
+    body.done();
+
+    http_pending = true;
+    http_sent_at = millis();
+}
+
+// Ferme la connexion HTTP dès que le serveur a répondu (ou après 2 s, ou s'il a coupé)
+void ESPTeleInfo::PollHttp()
+{
+    if (!http_pending)
+    {
+        return;
+    }
+    if (httpClient.available() || !httpClient.connected() || millis() - http_sent_at > 2000)
+    {
+        httpClient.stop();
+        http_pending = false;
+    }
+}

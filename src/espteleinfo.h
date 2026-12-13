@@ -27,6 +27,8 @@ public:
 
     void init(_Mode_e tic_mode, bool triphase);
     void initMqtt(char *server, uint16_t port, char *username, char *password, int period_data);
+    // url HTTP (POST JSON), vide = désactivé
+    void initHttp(const char *url);
     void loop(void);
 
     // les données de consommation
@@ -57,7 +59,17 @@ public:
 
 private:
     char logBuffer[100];
+    bool mqtt_enabled = false;
     char mqtt_user[32];
+    // envoi HTTP : hôte, port et chemin extraits de l'URL (hôte vide = désactivé)
+    char http_host[80] = {0};
+    char http_path[80] = {0};
+    uint16_t http_port = 80;
+    unsigned long ts_http = 0;
+    uint8_t http_fail = 0;        // échecs de connexion consécutifs (allonge la période d'envoi)
+    WiFiClient httpClient;        // connexion en cours : la réponse est lue plus tard, sans bloquer
+    bool http_pending = false;
+    unsigned long http_sent_at = 0;
     char mqtt_pwd[32];
 
     char *_adc0_ = (char *)"ADCO";
@@ -105,6 +117,9 @@ private:
     void SendAllUnsentData();
     void SendData(char *label, char *value);
     bool sendGenericData();
+    void SendHttp();
+    void PollHttp();
+    void writeJson(Print &out, ValueList *first);
 
     void clearAllDiscovery();
     void deleteMqttDiscovery(String label);

@@ -173,6 +173,7 @@ char mqtt_port[6];
 char mqtt_server_username[32];
 char mqtt_server_password[32];
 char data_transmission_period[10];
+char http_url[80]; // URL HTTP (POST JSON), stockée dans config.string_conf[0] et [1] (80 octets contigus)
 char UNIQUE_ID[30];
 char AP_NAME[30];
 
@@ -193,6 +194,7 @@ WiFiManagerParameter *custom_mqtt_port;
 WiFiManagerParameter *custom_mqtt_username;
 WiFiManagerParameter *custom_mqtt_password;
 WiFiManagerParameter *custom_data_transmission_period;
+WiFiManagerParameter *custom_http_url;
 WiFiManagerParameter *custom_link;
 WiFiManagerParameter *custom_version;
 
@@ -229,6 +231,21 @@ File currentVersionExists()
   // get the config file if exists and get its size
   File configFile = LittleFS.open(CONFIG_FILE, "r");
   return configFile;
+}
+
+// L'URL HTTP (79 car. max) occupe config.string_conf[0] et [1] : 80 octets contigus, inutilisés ailleurs
+// (pas de changement de format du fichier de configuration)
+void loadHttpUrlFromConfig()
+{
+  memcpy(http_url, &config.string_conf[0][0], sizeof(http_url) - 1);
+  http_url[sizeof(http_url) - 1] = '\0';
+}
+
+void saveHttpUrlToConfig(const char *url)
+{
+  char *dst = &config.string_conf[0][0];
+  memset(dst, 0, 80);
+  strncpy(dst, url, 79);
 }
 
 // Retreives configuration from filesystem
@@ -295,6 +312,7 @@ void readConfig()
       strcpy(mqtt_server_username, config.mqtt_server_username);
       strcpy(mqtt_server_password, config.mqtt_server_password);
       strcpy(data_transmission_period, config.data_transmission_period);
+      loadHttpUrlFromConfig();
 
       d->logPercent("Configuration chargée", 15);
     }
@@ -323,6 +341,8 @@ void saveParamCallback()
   strcpy(mqtt_server_username, custom_mqtt_username->getValue());
   strcpy(mqtt_server_password, custom_mqtt_password->getValue());
   strcpy(data_transmission_period, custom_data_transmission_period->getValue());
+  strncpy(http_url, custom_http_url->getValue(), sizeof(http_url) - 1);
+  http_url[sizeof(http_url) - 1] = '\0';
 
   d->logPercent("Sauvegarde configuration", 20);
 
@@ -353,6 +373,7 @@ void saveParamCallback()
     strcpy(config.mqtt_server_username, custom_mqtt_username->getValue());
     strcpy(config.mqtt_server_password, custom_mqtt_password->getValue());
     strcpy(config.data_transmission_period, custom_data_transmission_period->getValue());
+    saveHttpUrlToConfig(custom_http_url->getValue());
     strcpy(config.version, VERSION);
     configFile.write((byte *)&config, sizeof(config));
     configFile.close();
@@ -390,6 +411,7 @@ void saveParamCallback()
   }
   ti.init(config.mode_tic_standard ? TINFO_MODE_STANDARD : TINFO_MODE_HISTORIQUE, config.mode_triphase);
   ti.initMqtt(config.mqtt_server, port, config.mqtt_server_username, config.mqtt_server_password, atoi(config.data_transmission_period));
+  ti.initHttp(http_url);
   ti.sendMqttDiscovery();
   initButton();
   d->logPercent("Terminé", 100);
@@ -576,6 +598,7 @@ void setup()
   custom_mqtt_username = new WiFiManagerParameter("username", "MQTT login (taille max 32)", mqtt_server_username, 32);
   custom_mqtt_password = new WiFiManagerParameter("password", "MQTT mot de passe (taille max 32)", mqtt_server_password, 32, "type=\"password\"");
   custom_data_transmission_period = new WiFiManagerParameter("data_transmission_period", "Délai entre envoi données (secondes) [Laisser vide pour temps réel]", data_transmission_period, 10);
+  custom_http_url = new WiFiManagerParameter("http_url", "URL HTTP pour envoi JSON (vide = désactivé, taille max 79)", http_url, 79);
   custom_link = new WiFiManagerParameter("<p><a href='https://342apps.net/teleinfokit'>Documentation Teleinfokit</a></p>");
   custom_version = new WiFiManagerParameter(VERSION);
 
@@ -587,6 +610,7 @@ void setup()
   wm.addParameter(custom_mqtt_username);
   wm.addParameter(custom_mqtt_password);
   wm.addParameter(custom_data_transmission_period);
+  wm.addParameter(custom_http_url);
   wm.addParameter(custom_link);
   wm.addParameter(custom_version);
   wm.setCustomHeadElement("<style>body{background-color: #F9FAFB; color: #375c72;} .msg.S {border-left-color: #477089;} button{color: #FFF; background-color: #81AECA;}</style>");
@@ -712,6 +736,7 @@ void setup()
     }
 
     ti.initMqtt(config.mqtt_server, port, config.mqtt_server_username, config.mqtt_server_password, atoi(config.data_transmission_period));
+    ti.initHttp(http_url);
 
     d->logPercent("Obtention de l'heure", 60);
     d->getTime();

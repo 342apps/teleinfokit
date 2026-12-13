@@ -173,7 +173,7 @@ char mqtt_port[6];
 char mqtt_server_username[32];
 char mqtt_server_password[32];
 char data_transmission_period[10];
-char http_url[80]; // URL HTTP (POST JSON), stockée dans config.string_conf[0] (39 car.) + [1] (40 car.)
+char http_url[80]; // URL HTTP (POST JSON), stockée dans config.string_conf[0] et [1] (80 octets contigus)
 char UNIQUE_ID[30];
 char AP_NAME[30];
 
@@ -233,28 +233,19 @@ File currentVersionExists()
   return configFile;
 }
 
-// L'URL HTTP tient dans les champs génériques de la config (pas de changement de format du fichier)
+// L'URL HTTP (79 car. max) occupe config.string_conf[0] et [1] : 80 octets contigus, inutilisés ailleurs
+// (pas de changement de format du fichier de configuration)
 void loadHttpUrlFromConfig()
 {
-  strncpy(http_url, config.string_conf[0], 39);
-  http_url[39] = '\0';
-  strncat(http_url, config.string_conf[1], sizeof(http_url) - strlen(http_url) - 1);
+  memcpy(http_url, &config.string_conf[0][0], sizeof(http_url) - 1);
+  http_url[sizeof(http_url) - 1] = '\0';
 }
 
 void saveHttpUrlToConfig(const char *url)
 {
-  memset(config.string_conf[0], 0, sizeof(config.string_conf[0]));
-  memset(config.string_conf[1], 0, sizeof(config.string_conf[1]));
-  size_t len = strlen(url);
-  if (len > 79)
-  {
-    len = 79;
-  }
-  strncpy(config.string_conf[0], url, len > 39 ? 39 : len);
-  if (len > 39)
-  {
-    strncpy(config.string_conf[1], url + 39, len - 39);
-  }
+  char *dst = &config.string_conf[0][0];
+  memset(dst, 0, 80);
+  strncpy(dst, url, 79);
 }
 
 // Retreives configuration from filesystem

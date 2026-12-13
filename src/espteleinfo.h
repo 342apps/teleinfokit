@@ -8,7 +8,6 @@
 #include <ESP8266WiFi.h>
 #include <LibTeleinfo.h>
 #include <PubSubClient.h>
-#include <ESP8266HTTPClient.h>
 #include "version.h"
 
 // Linked list structure containing all values received
@@ -62,8 +61,15 @@ private:
     char logBuffer[100];
     bool mqtt_enabled = false;
     char mqtt_user[32];
-    char http_url[90] = {0};
+    // envoi HTTP : hôte, port et chemin extraits de l'URL (hôte vide = désactivé)
+    char http_host[80] = {0};
+    char http_path[80] = {0};
+    uint16_t http_port = 80;
     unsigned long ts_http = 0;
+    uint8_t http_fail = 0;        // échecs de connexion consécutifs (allonge la période d'envoi)
+    WiFiClient httpClient;        // connexion en cours : la réponse est lue plus tard, sans bloquer
+    bool http_pending = false;
+    unsigned long http_sent_at = 0;
     char mqtt_pwd[32];
 
     char *_adc0_ = (char *)"ADCO";
@@ -112,6 +118,8 @@ private:
     void SendData(char *label, char *value);
     bool sendGenericData();
     void SendHttp();
+    void PollHttp();
+    void writeJson(Print &out, ValueList *first);
 
     void clearAllDiscovery();
     void deleteMqttDiscovery(String label);
